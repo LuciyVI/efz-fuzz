@@ -407,7 +407,7 @@ report_summary(R,Out) ->
       corpus_size=>length(maps:get(corpus,R,[])),
       paths=>#{out=>str(Out),report=>str(filename:join(Out,"report.term")),
           summary=>str(filename:join(Out,"report.json")),crashes=>str(filename:join(Out,"crashes"))}},
-    maps:merge(Base,snapshot(maps:with([provider,provider_stats,feature_stability,
+    maps:merge(Base,snapshot(maps:with([provider,provider_stats,feature_stability,coverage_idle,
         target_report_schema_version,target_execution,target_session,sequence_journal,target_audit,
         history_sensitivity,preflight_audit,target_timing,
         epoch_end_outcome,epoch_end_reason],R))).

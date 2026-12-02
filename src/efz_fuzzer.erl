@@ -57,6 +57,8 @@ init(C) ->
            worker => Worker, worker_monitor => WorkerRef,execution_context=>undefined,
            stop_requested=>false,monitor_pending=>false,monitor_snapshot=>maps:merge(TargetFields,#{schema_version=>1,target=>maps:get(target,C),
              status=>running,max_iterations=>maps:get(max_iterations,C),elapsed_ms=>0,stats=>#{},last=>null,
+             coverage_idle=>efz_coverage_idle:public(
+                 efz_coverage_idle:new(maps:get(stop_after_no_new_coverage_seconds,C)),0),
              feature_stability=>Feature}),
            execution_identities=>maps:get(execution_identities,C),max_input_bytes=>maps:get(max_input_bytes,C)}}.
 handle_call(request_stop,_,#{stop_requested:=true}=S)->{reply,ok,S};
@@ -78,6 +80,7 @@ handle_call(monitor_snapshot, _, #{worker:=Worker,report:=Report}=S) ->
     Reply=case Report of pending->Cached;_->Cached#{status=>maps:get(status,Report),
         stats=>maps:remove(primary_infrastructure_failure,maps:get(stats,Report)),
         feature_stability=>maps:get(feature_stability,Report,maps:get(feature_stability,Cached)),
+        coverage_idle=>maps:get(coverage_idle,Report,maps:get(coverage_idle,Cached)),
         target_phase=>case maps:is_key(target_execution,Report) of true->stopped;
             false->maps:get(target_phase,Cached,none) end,
         target_audit=>maps:get(target_audit,Report,maps:get(target_audit,Cached,#{})),
