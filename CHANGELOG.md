@@ -31,6 +31,9 @@ changes on the main branch that have not yet been assigned to a release.
 
 ### Fixed
 
+- Preserve the failure phase, operation, exception class, sanitized reason and
+  up to four stack frames in disposable provider diagnostics. The existing
+  error result is unchanged.
 - Release abandoned waiters when a campaign ends.
 - Preserve local provider outcomes and hand off pending requests when an
   Erlamsa worker is recycled.

@@ -90,37 +90,87 @@ guardian(Owner, Ref, Input, Request, P, Launch, Started, Deadline) ->
              input_bytes => byte_size(Input)},
     _ = store(Base),
     try
+        setup_step(load_modules),
         {module, efz_provider_port} = code:ensure_loaded(efz_provider_port),
         {module, efz_provider_wire} = code:ensure_loaded(efz_provider_wire),
         loop(initialize(Base, Input, Request, P, Launch))
-    catch _:_ ->
-        loop(begin_cleanup({error, {infrastructure, provider_setup_failed}}, get({?MODULE, state})))
+    catch Class:Reason:Stack ->
+        State = get({?MODULE, state}),
+        Diagnostic = diagnostic(maps:get(phase, State), Class, Reason, Stack),
+        loop(begin_cleanup({error, {infrastructure, provider_setup_failed}},
+                           State#{provider_diagnostic => Diagnostic}))
     after
         close_all(get({?MODULE, state})),
         erlang:demonitor(Monitor, [flush]),
+        erase({?MODULE, setup_step}),
         erase({?MODULE, state})
     end.
 
 store(S) -> put({?MODULE, state}, S), S.
 
+%% A setup exception can precede the next state transition. Record the step
+%% separately so the cleanup snapshot still owns every acquired resource.
+setup_step(Step) -> put({?MODULE, setup_step}, Step), ok.
+
+diagnostic(Phase, Class, Reason, Stack) ->
+    Step = case Phase of setup -> get({?MODULE, setup_step}); _ -> Phase end,
+    %% Stack arguments and exception terms can contain payloads or launch args.
+    Frames = [{M, F, frame_arity(A), frame_line(Info)} ||
+                 {M, F, A, Info} <- lists:sublist(Stack, 4)],
+    #{phase => Phase, step => Step, class => Class,
+      reason => diagnostic_reason(Reason), frames => Frames}.
+
+frame_line(Info) ->
+    case proplists:get_value(line, Info) of
+        Line when is_integer(Line) -> Line;
+        _ -> undefined
+    end.
+
+frame_arity(A) when is_integer(A) -> A;
+frame_arity(_) -> redacted.
+
+diagnostic_reason({badmatch, {error, Code}}) -> diagnostic_code(Code);
+diagnostic_reason({error, Code}) -> diagnostic_code(Code);
+diagnostic_reason({badkey, _}) -> badkey;
+diagnostic_reason({badmatch, _}) -> badmatch;
+diagnostic_reason(Reason) -> diagnostic_code(Reason).
+
+diagnostic_code(Code) ->
+    case lists:member(Code, [eperm, eacces, eaddrinuse, eaddrnotavail, eafnosupport,
+                             eagain, emfile, enfile, enomem, enobufs, enospc, enoent,
+                             eexist, erofs, einval, enametoolong, enotdir, enotsup,
+                             badarg, system_limit, undef, function_clause, timeout,
+                             nofile, on_load_failure, directory_unavailable,
+                             wire_nonportable, wire_size, wire_format, wire_depth,
+                             wire_nodes, wire_container, wire_compressed, wire_runtime_object]) of
+        true -> Code;
+        false -> redacted
+    end.
+
 initialize(S0, Input, Request, P, Launch) ->
+    setup_step(core_path),
     CorePath = path(maps:get(core_path, P)),
+    setup_step(encode_request),
     EncodeStarted = erlang:monotonic_time(microsecond),
     {ok, Payload} = efz_provider_wire:encode(#{input => Input, request => Request,
         context => maps:get(core_context, P), identity => maps:get(core_identity, P)}),
     PayloadEncodeUs = elapsed(EncodeStarted),
+    setup_step(nonce),
     Nonce = crypto:strong_rand_bytes(32),
     Guardian = self(), Token = make_ref(),
+    setup_step(directory),
     spawn(fun() -> directory_owner(Guardian, Token) end),
     S1 = await_directory(Token, S0),
     case maps:get(phase, S1) of
         cleanup -> S1;
         setup ->
             SocketPath = filename:join(maps:get(dir, S1), "socket"),
+            setup_step(listen),
             {ok, Listener} = gen_tcp:listen(0, [binary, {packet, 4},
                 {packet_size, ?MAX_FRAME}, {active, false}, {backlog, 1},
                 {ifaddr, {local, SocketPath}}]),
             S2 = store(S1#{listener => Listener}),
+            setup_step(launch_args),
             Ebin = filename:dirname(code:which(?MODULE)),
             Default = ["+S", "1:1", "+A", "1", "-noshell", "-noinput",
                 "-pa", Ebin, CorePath, "-s", "efz_provider_port", "main",
@@ -128,13 +178,18 @@ initialize(S0, Input, Request, P, Launch) ->
             Args = case Launch of default -> Default;
                 _ -> Launch(SocketPath, binary_to_list(binary:encode_hex(Nonce)), Default) end,
             true = valid_args(Args),
+            setup_step(find_erl),
             Erl = os:find_executable("erl"), true = is_list(Erl),
+            setup_step(find_python),
             Python = os:find_executable("python3"), true = is_list(Python),
             LaunchStarted = erlang:monotonic_time(microsecond),
+            setup_step(launcher),
+            LauncherArgs = ["-u", bootstrap(), launcher(), Erl | Args],
+            setup_step(open_port),
             Port = open_port({spawn_executable, Python},
                 [binary, exit_status, use_stdio, stderr_to_stdout, {line, 16384},
                  {env, [{"ERL_CRASH_DUMP", "/dev/null"}]},
-                 {args, ["-u", bootstrap(), launcher(), Erl | Args]}]),
+                 {args, LauncherArgs}]),
             store(S2#{port => Port, phase => accept, payload => Payload,
                       nonce => Nonce, context => maps:get(core_context, P),
                       payload_encode_us => PayloadEncodeUs,
@@ -181,19 +236,26 @@ bootstrap_path() -> bootstrap().
 directory_owner(Guardian, Token) ->
     Monitor = erlang:monitor(process, Guardian),
     try
+        setup_step(make_dir),
         Dir = private_directory(4),
         Guardian ! {provider_directory, Token, Dir},
         receive {'DOWN', Monitor, process, Guardian, _} -> remove_directory(Dir) end
-    catch _:_ -> Guardian ! {provider_directory_error, Token} end.
+    catch Class:Reason:Stack ->
+        Guardian ! {provider_directory_error, Token, diagnostic(setup, Class, Reason, Stack)}
+    end.
 
 private_directory(0) -> error(directory_unavailable);
 private_directory(Tries) ->
     Name = "/tmp/efz-provider-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(12))),
     case file:make_dir(Name) of
-        ok -> case file:change_mode(Name, 8#700) of
-            ok -> Name; _ -> _ = file:del_dir(Name), error(directory_permissions) end;
+        ok ->
+            setup_step(change_mode),
+            case file:change_mode(Name, 8#700) of
+                ok -> Name;
+                {error, Code} -> _ = file:del_dir(Name), error(Code)
+            end;
         {error, eexist} -> private_directory(Tries - 1);
-        _ -> error(directory_unavailable)
+        {error, Code} -> error(Code)
     end.
 
 await_directory(Token, S) ->
@@ -201,7 +263,9 @@ await_directory(Token, S) ->
     Wait = max(0, maps:get(deadline, S) - erlang:monotonic_time(millisecond)),
     receive
         {provider_directory, Token, Dir} -> store(S#{dir => Dir});
-        {provider_directory_error, Token} -> error(directory_unavailable);
+        {provider_directory_error, Token, Diagnostic} ->
+            begin_cleanup({error, {infrastructure, provider_setup_failed}},
+                          S#{provider_diagnostic => Diagnostic});
         {efz_mutation_cancel, Ref} -> begin_cleanup(cancelled, S);
         {'DOWN', Monitor, process, _, _} -> begin_cleanup(cancelled, S#{deliver => false})
     after Wait -> begin_cleanup({timeout, deadline}, S) end.
@@ -419,8 +483,16 @@ finish(S, Confirmed) ->
         input_bytes => maps:get(input_bytes, S, 0), output_bytes => OutputBytes,
         core_us => maps:get(core_us, S)},
     RuntimeBase = maps:merge(Runtime0, maps:get(provider_timing,S,#{})),
-    Runtime = maps:merge(RuntimeBase, maps:filter(fun(_, V) -> is_integer(V) end,
+    Runtime1 = maps:merge(RuntimeBase, maps:filter(fun(_, V) -> is_integer(V) end,
         maps:with([os_pid, launcher_pid], S))),
+    %% Some callers (including run/3) discard Runtime. Log only the safe fields
+    %% after cleanup, so an exception is also visible in captured test output.
+    Runtime = case S of
+        #{provider_diagnostic := Diagnostic} ->
+            _ = catch logger:warning("EFZ provider exception: ~p", [Diagnostic]),
+            Runtime1#{provider_diagnostic => Diagnostic};
+        _ -> Runtime1
+    end,
     _ = case maps:get(deliver, S) of
         true -> maps:get(owner, S) ! {efz_mutation_reply, maps:get(ref, S), Result, Runtime};
         false -> ok

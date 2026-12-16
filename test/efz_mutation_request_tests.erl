@@ -11,6 +11,7 @@ success_only_after_reap_test() ->
     {Result, Runtime} = reply(Ref),
     ?assertMatch({ok,<<1,2,0>>,#{operation:=fixture}}, Result),
     assert_reaped(Runtime),
+    ?assertNot(maps:is_key(provider_diagnostic, Runtime)),
     ?assert(maps:get(latency_us,Runtime) > maps:get(core_us,Runtime)),
     ?assert(maps:get(worker_startup_us,Runtime) > 0),
     ?assert(maps:get(request_total_us,Runtime) >= maps:get(worker_startup_us,Runtime)),
@@ -98,7 +99,28 @@ invalid_request_does_not_launch_test() ->
     {ok,G,Ref} = efz_mutation_request:start(self(),<<>>,#{bad=>self()},P),
     {Result,Runtime} = reply(Ref),
     ?assertMatch({error,{infrastructure,provider_setup_failed}},Result),
+    ?assertMatch(#{provider_diagnostic := #{phase := setup, step := encode_request,
+                                           class := error, reason := wire_nonportable}}, Runtime),
     ?assertEqual(true,maps:get(cleanup_confirmed,Runtime)), await_dead(G,1000).
+
+launch_exception_diagnostic_test() ->
+    Before = directories(),
+    Secret = <<"private-test-value">>,
+    lists:foreach(fun({Cause, Expected}) ->
+        Launch = fun(_, _, _) -> error(Cause, [Secret]) end,
+        {ok,G,Ref} = efz_mutation_request:start_test(self(), {Secret,#{}}, provider(2000), Launch),
+        {Result,Runtime} = reply(Ref),
+        ?assertEqual({error,{infrastructure,provider_setup_failed}}, Result),
+        ?assertMatch(#{cleanup_confirmed := true}, Runtime),
+        Diagnostic = maps:get(provider_diagnostic, Runtime),
+        ?assertMatch(#{phase := setup, step := launch_args, class := error,
+                       reason := Expected}, Diagnostic),
+        Frames = maps:get(frames, Diagnostic),
+        ?assert(length(Frames) =< 4),
+        ?assertEqual(nomatch, binary:match(term_to_binary(Diagnostic), Secret)),
+        await_dead(G,1000)
+    end, [{{badmatch,{error,eperm}}, eperm}, {{sensitive,Secret}, redacted}]),
+    await(fun() -> directories() =:= Before end,1000).
 
 native_hang_is_killed_test_() ->
     {timeout,15,fun() ->
