@@ -138,6 +138,9 @@ efz:stop().
 `run/4` 添加执行范围覆盖元数据。自动活动要求已验证产物，不回退到手动反馈。
 不要预加载普通目标，也不要在活动期间替换目标代码；切换构建时使用新 VM。
 
+关于编写、接入和检查自定义 EFZ harness（包括 term/API 与有状态目标）的分步指南，
+请使用仓库技能 `.dsh/skills/efz-harness-authoring/SKILL.md`。
+
 ```sh
 # 确定性覆盖、语义、标识与生命周期检查：
 rebar3 eunit --module=efz_phase2_tests

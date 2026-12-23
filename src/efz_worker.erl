@@ -7,8 +7,9 @@ start_link(C) -> gen_server:start_link(?MODULE, C, []).
 init(C) ->
     Builds = maps:from_list([{maps:get(module, M), maps:get(build_id, M)} || M <- maps:get(manifests, C)]),
     Schema = case maps:get(coverage_backend, C) of
-        bitmap -> {ok, PreparedSchema} = efz_coverage:prepare_schema(
-            maps:get(manifests, C), maps:get(coverage_bitmap_bits, C)), PreparedSchema;
+        bitmap -> {ok, Metric} = efz_cov_manifest:common_metric(maps:get(manifests, C)),
+            {ok, PreparedSchema} = efz_coverage:prepare_schema(
+                maps:get(manifests, C), maps:get(coverage_bitmap_bits, C), Metric), PreparedSchema;
         otp_native_public -> efz_coverage:prepare_native(maps:get(manifests,C));
         _ -> undefined
     end,

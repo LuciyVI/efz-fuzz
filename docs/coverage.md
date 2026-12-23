@@ -17,6 +17,42 @@ see [its contract and measurements](hit-count-experiment.md). Neither mode has a
 hashed bitmap, inferred CFG edge, or previous-probe transition state. The opt-in
 bitmap backend stores these exact structural probes in collision-free slots.
 
+### Edge transition metric (opt-in)
+
+`efz_instrument:compile/2` accepts `coverage_metric => clause_outcome_probe |
+edge_transition` (default `clause_outcome_probe`). The selected metric is
+recorded in the artifact manifest (`metric => ...`) and is part of the build
+identity, so point and edge artifacts never share a build identity.
+
+For `edge_transition` the transform emits `efz_cov_rt:edge({Module, BuildId,
+ProbeId})` instead of `efz_cov_rt:hit/1`. The runtime keeps an execution-scoped
+previous probe and records the exact transition `{Module, BuildId, {edge,
+From, To}}` where `From` is `start` (the first probe of an execution) or the
+previous probe identity `{Module, BuildId, ProbeId}`. The pair set is the
+novelty unit, so two different call orders over the same points are distinct
+(e.g. `A->B` differs from `B->A`), and a transition into an already known
+clause from a different predecessor is new.
+
+- ETS backends store the pair identity in the execution table like a probe;
+  the previous pointer is shared by the root and admitted descendants.
+- The bitmap backend precomputes a dense collision-free slot layout from the
+  manifest: per selected module `N` slots for `start`->probe followed by `N*N`
+  slots for same-module probe pairs. Cross-module edge sources are rejected by
+  the bitmap backend (`cross_module_edge_not_in_bitmap`); such transitions are
+  represented only by the ETS backends. The required bits are
+  `sum(N + N*N)`; raise `coverage_bitmap_bits` accordingly.
+- Feedback, corpus retention, validation and manifest checks reuse the exact
+  identity machinery; `new_probes` and `retention_reason` carry edge
+  identities with the same semantics as point probes.
+- Manifests declare `metric => edge_transition`; `efz_cov_manifest:validate/1`,
+  `validate_observed/3` and the prepared plan validate `start` and
+  node-to-node transitions against the module's probe ids. Mixed metrics in
+  one campaign are rejected at preparation.
+- `coverage_feedback => hit_count` applies only to point metrics; the bitmap
+  backend accepts edge presence only. Edge filtering is independent of the
+  point metric and both can be combined in one campaign only as separate
+  artifacts of one metric per campaign.
+
 The [bitmap storage architecture](coverage-bitmap-architecture.md) keeps these
 structural probes and exact identities. For automatic presence campaigns, set
 `coverage_backend => bitmap` and optionally `coverage_bitmap_bits => 65536`

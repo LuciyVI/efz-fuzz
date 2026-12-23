@@ -143,8 +143,12 @@ prepare_coverage(#{coverage := automatic, coverage_backend := otp_native_public}
 prepare_coverage(#{coverage := automatic} = C) ->
     case efz_instrument:preflight(maps:get(artifacts, C, [])) of
         {ok, Ms} -> case maps:get(coverage_backend, C) of
-            bitmap -> case efz_coverage:check_capacity(Ms, maps:get(coverage_bitmap_bits, C)) of
-                ok -> check_target(C#{manifests => Ms});
+            bitmap -> case efz_cov_manifest:common_metric(Ms) of
+                {ok, Metric} -> case efz_coverage:check_capacity(Ms,
+                        maps:get(coverage_bitmap_bits, C), Metric) of
+                    ok -> check_target(C#{manifests => Ms});
+                    Error -> Error
+                end;
                 Error -> Error
             end;
             _ -> check_target(C#{manifests => Ms})

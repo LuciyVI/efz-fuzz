@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-`src/` contains the Erlang application, campaign loop, mutation planner, coverage collectors, corpus storage, and replay APIs. `test/` holds EUnit modules, Common Test suites, and target fixtures. `examples/` contains runnable parser and Cowboy harnesses. `scripts/` provides preparation, fuzzing, replay, and benchmark drivers. Architecture and operational notes live in `docs/`; generated builds belong in `_build/`.
+`src/` contains the Erlang application, campaign loop, mutation planner, coverage collectors, corpus storage, and replay APIs. `test/` holds EUnit modules, Common Test suites, and target fixtures. `examples/` contains runnable parser and Cowboy harnesses. `scripts/` provides preparation, fuzzing, replay, and benchmark drivers. Architecture and operational notes live in `docs/`; generated builds belong in `_build/`. Agent skills for this repository live in `.dsh/skills/`.
 
 `c_src/` builds the existing Linux VM launcher into `priv/`. The optional Gleam package lives in `gleam/efz_semantic/`; its integration contracts are documented in `docs/gleam-layer/`.
 

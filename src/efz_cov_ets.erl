@@ -1,6 +1,6 @@
 %% Adapter for the existing ETS execution storage and exact Erlang sets.
 -module(efz_cov_ets).
--export([open/2, attach/1, hit/2, snapshot/1, counts/1, count_features/2, close/1,
+-export([open/2, attach/1, hit/2, edge/2, snapshot/1, counts/1, count_features/2, close/1,
          new_global/0, unseen/2, merge/2, global_snapshot/1,
          modules_seen/2, missing_modules/2]).
 
@@ -62,6 +62,28 @@ insert(Id,Ref,Table,Owner) ->
         true -> Owner!{efz_cov_observed,Ref,Id},ok;
         false -> ok
     end.
+
+%% Edge observation. The previous probe is execution-scoped state shared by
+%% the root and admitted descendants, so a transition is
+%% {Module, BuildId, {edge, FromProbeId | start, ToProbeId}}. Only the pair is
+%% recorded; the point identities are not added to the edge coverage set.
+edge(Id, {efz_context,1,Ref,Table0,Owner}) ->
+    Table = table(Table0),
+    try
+        From = case ets:lookup(Table, '$efz_prev') of
+            [{'$efz_prev', P}] -> P;
+            _ -> start
+        end,
+        {M, B, To} = Id,
+        Edge = {M, B, {edge, From, To}},
+        insert(Edge, Ref, Table, Owner),
+        _ = ets:insert(Table, {'$efz_prev', {M, B, To}}),
+        ok
+    catch error:badarg ->
+        Owner!{efz_cov_failure,Ref,invalid_table},
+        error({efz_infrastructure,invalid_coverage_table})
+    end;
+edge(_, _) -> error({efz_infrastructure,invalid_coverage_context}).
 
 snapshot({efz_context,1,_,{ets_count,_},_}=Context) ->
     case counts(Context) of

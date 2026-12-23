@@ -62,10 +62,16 @@ compile_target(File, #{modules := Modules, outdir := Out} = C) ->
         ok = check_source_options(File, Opts),
         ok = check_output(AbsOut),
         IdentityOpts = [O || O <- Opts, relevant(O)],
+        Metric = maps:get(coverage_metric, C, clause_outcome_probe),
+        case lists:member(Metric, [clause_outcome_probe, edge_transition]) of
+            true -> ok;
+            false -> error({unsupported_coverage_metric, Metric})
+        end,
         CompileOpts = Opts ++ [binary, return_errors, return_warnings,
             {error_location, column}, {parse_transform, efz_instrument_pt},
             {efz_modules, Modules}, {efz_source_root, Root},
-            {efz_identity_options, IdentityOpts}, {efz_strict, maps:get(strict, C, true)}],
+            {efz_identity_options, IdentityOpts}, {efz_strict, maps:get(strict, C, true)},
+            {efz_metric, Metric}],
         Result = compile:noenv_file(File, CompileOpts),
         case Result of
             {ok, M, Beam, Warnings} -> write_artifact(M, Beam, Out, Warnings);

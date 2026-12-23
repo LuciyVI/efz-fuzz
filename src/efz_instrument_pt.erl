@@ -38,9 +38,14 @@ parse_transform(Forms, Options) ->
     Canonical = [canonical_form(F, Root) || F <- Forms],
     IdentityOpts = proplists:get_value(efz_identity_options, Options, []),
     CompilerVsn = compile:module_info(md5),
+    Metric = proplists:get_value(efz_metric, Options, clause_outcome_probe),
+    case lists:member(Metric, [clause_outcome_probe, edge_transition]) of
+        true -> ok;
+        false -> error({unsupported_coverage_metric, Metric})
+    end,
     Build = crypto:hash(sha256, term_to_binary({1, erlang:system_info(otp_release),
-                                             CompilerVsn, Canonical, IdentityOpts})),
-    S0 = #{module => M, build => Build, next => 1, probes => [],
+                                             CompilerVsn, Canonical, IdentityOpts, Metric})),
+    S0 = #{module => M, build => Build, next => 1, probes => [], metric => Metric,
            diagnostics => [], root => Root, file => undefined},
     {Transformed, S} = lists:mapfoldl(fun form/2, S0, Forms),
     Ds = lists:reverse(maps:get(diagnostics, S)),
@@ -50,7 +55,7 @@ parse_transform(Forms, Options) ->
         _ -> ok
     end,
     Manifest = #{schema_version => 1, instrumentation_version => 1,
-                 metric => clause_outcome_probe, module => M, build_id => Build,
+                 metric => maps:get(metric, S), module => M, build_id => Build,
                  toolchain => #{otp => erlang:system_info(otp_release), compiler => CompilerVsn},
                  probes => lists:reverse(maps:get(probes, S)), limitations => Ds},
     %% Attributes must precede function definitions for erl_lint.
@@ -113,12 +118,17 @@ body(Es, Kind, A, Path, S) ->
     {Probe, S1} = probe(Kind, A, Path, S),
     {New, S2} = exprs(Es, Path ++ [body], S1),
     {[Probe | New], S2}.
-probe(Kind, A, Path, S = #{next := Id, module := M, build := B, probes := Ps}) ->
+probe(Kind, A, Path, S = #{next := Id, module := M, build := B, probes := Ps,
+                           metric := Metric}) ->
     {F, Ar} = maps:get(function, S),
     Entry = #{probe_id => Id, function => F, arity => Ar, kind => Kind,
               structural_location => Path, source_file => maps:get(file, S),
               line => erl_anno:line(A), column => erl_anno:column(A)},
-    Call = {call, A, {remote, A, {atom, A, efz_cov_rt}, {atom, A, hit}},
+    Function = case Metric of
+        edge_transition -> edge;
+        _ -> hit
+    end,
+    Call = {call, A, {remote, A, {atom, A, efz_cov_rt}, {atom, A, Function}},
             [erl_parse:map_anno(fun(_) -> A end, erl_parse:abstract({M, B, Id}))]},
     {Call, S#{next => Id + 1, probes => [Entry | Ps]}}.
 

@@ -1,9 +1,9 @@
 %% Storage boundary for one execution and the campaign's exact probe set.
 %% The execution context is deliberately kept in its historical wire shape.
 -module(efz_coverage).
--export([open/2, open/3, attach/1, hit/2, snapshot/1, snapshot_bits/1,
-         counts/1, count_features/2, close/1, prepare_schema/2, release_schema/1,
-         check_capacity/2, valid_schema/2, new_global/1, unseen_bits/2,
+-export([open/2, open/3, attach/1, hit/2, edge/2, snapshot/1, snapshot_bits/1,
+         counts/1, count_features/2, close/1, prepare_schema/2, prepare_schema/3, release_schema/1,
+         check_capacity/2, check_capacity/3, valid_schema/2, new_global/1, unseen_bits/2,
          merge_bits/2, decode_new/2, allocate_execution/1, open/4,
          seal/1, has_new/2, unseen_sealed/2, commit_sealed/2,
          sealed_count/1, diagnostic_snapshot/1,
@@ -33,6 +33,10 @@ attach(Context) -> efz_cov_ets:attach(Context).
 hit(Id, {efz_context, 1, _, {bitmap, _, _, _}, _} = Context) -> efz_cov_bitmap:hit(Id, Context);
 hit(_, {efz_context,1,_,none,_}) -> error({efz_infrastructure,hit_in_no_coverage_mode});
 hit(Id, Context) -> efz_cov_ets:hit(Id, Context).
+edge(Id, {efz_context, 1, _, {bitmap, _, _, _}, _} = Context) -> efz_cov_bitmap:edge(Id, Context);
+edge(Id, {efz_context,1,_,none,_} = Context) -> efz_cov_ets:edge(Id, Context);
+edge(Id, {efz_context, 1, _, {otp_native_public,_}, _} = Context) -> efz_cov_ets:edge(Id, Context);
+edge(Id, Context) -> efz_cov_ets:edge(Id, Context).
 snapshot({efz_context, 1, _, {bitmap, _, _, _}, _} = Context) -> efz_cov_bitmap:snapshot(Context);
 snapshot({efz_context,1,_,none,_}) -> {ok,[]};
 snapshot({efz_context, 1, _, {otp_native_public,Schema}, _}) -> efz_cov_native_public:collect(Schema);
@@ -47,8 +51,10 @@ close({efz_context, 1, _, {otp_native_public,_}, _} = Context) -> efz_cov_native
 close(Context) -> efz_cov_ets:close(Context).
 
 prepare_schema(Manifests, Bits) -> efz_cov_bitmap:prepare(Manifests, Bits).
+prepare_schema(Manifests, Bits, Metric) -> efz_cov_bitmap:prepare(Manifests, Bits, Metric).
 release_schema(Schema) -> efz_cov_bitmap:release(Schema).
 check_capacity(Manifests, Bits) -> efz_cov_bitmap:check_capacity(Manifests, Bits).
+check_capacity(Manifests, Bits, Metric) -> efz_cov_bitmap:check_capacity(Manifests, Bits, Metric).
 valid_schema(Schema, Builds) -> efz_cov_bitmap:valid_schema(Schema, Builds).
 new_global(Schema) -> efz_cov_bitmap:new_global(Schema).
 prepare_native(Manifests) -> efz_cov_native_public:prepare(Manifests).

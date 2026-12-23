@@ -179,6 +179,10 @@ Las campañas automáticas requieren artefactos validados; no recurren a
 realimentación manual. No precargue un objetivo ordinario ni reemplace su código
 durante una campaña; use una VM nueva al cambiar de compilación.
 
+Para una guía paso a paso sobre cómo escribir, conectar y comprobar sus propios
+harnesses EFZ (incluidos objetivos term/API y con estado), use la skill del
+repositorio `.dsh/skills/efz-harness-authoring/SKILL.md`.
+
 ```sh
 # Comprobaciones deterministas de cobertura, semántica, identidad y ciclo de vida:
 rebar3 eunit --module=efz_phase2_tests

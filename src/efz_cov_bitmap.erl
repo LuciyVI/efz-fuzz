@@ -1,7 +1,7 @@
 %% Presence-only bitmap storage. Slots are dense, exact manifest identities.
 -module(efz_cov_bitmap).
--export([check_capacity/2, prepare/2, release/1, valid_schema/1, valid_schema/2, open/1,
-         attach/1, hit/2, snapshot/1, snapshot_bits/1, close/1, reset/1,
+-export([check_capacity/2, check_capacity/3, prepare/2, prepare/3, release/1, valid_schema/1, valid_schema/2, open/1,
+         attach/1, hit/2, edge/2, snapshot/1, snapshot_bits/1, close/1, reset/1,
          clear_quiescent/1, new_global/1, unseen_bits/2, merge_bits/2,
          decode/2, global_snapshot/2, fingerprint/1, memory/1, cas_word/4,
          allocate/1, open/2, seal/1, has_new/2, unseen_sealed/2,
@@ -13,31 +13,103 @@
 -opaque snapshot() :: {efz_bitmap_snapshot, 1, binary(), binary()}.
 -export_type([schema/0, context/0, snapshot/0]).
 
-check_capacity(Manifests, Bits) when is_integer(Bits), Bits > 0, Bits rem 64 =:= 0 ->
+check_capacity(Manifests, Bits) ->
+    check_capacity(Manifests, Bits, clause_outcome_probe).
+
+check_capacity(Manifests, Bits, Metric) when is_integer(Bits), Bits > 0, Bits rem 64 =:= 0,
+                                             (Metric =:= clause_outcome_probe orelse
+                                              Metric =:= edge_transition) ->
     case validate_manifests(Manifests) of
-        {ok, Ids, _} when length(Ids) =< Bits -> ok;
-        {ok, Ids, _} -> {error, {bitmap_capacity_exceeded,
-                                   #{required_bits => length(Ids), configured_bits => Bits}}};
+        {ok, Ids, _} ->
+            case [M || M <- Manifests, efz_cov_manifest:metric(M) =/= Metric] of
+                [] ->
+                    Required = case Metric of
+                        edge_transition -> edge_capacity(Manifests);
+                        _ -> length(Ids)
+                    end,
+                    case Required =< Bits of
+                        true -> ok;
+                        false -> {error, {bitmap_capacity_exceeded,
+                                           #{required_bits => Required, configured_bits => Bits}}}
+                    end;
+                Bad -> {error, {incompatible_bitmap_metric, Metric,
+                                [maps:get(module, M) || M <- Bad]}}
+            end;
         Error -> Error
     end;
-check_capacity(_, _) -> {error, invalid_bitmap_capacity}.
+check_capacity(_, _, _) -> {error, invalid_bitmap_capacity}.
 
-prepare(Manifests, Bits) ->
-    case check_capacity(Manifests, Bits) of
+%% Arithmetic edge slots: for each selected module in canonical order,
+%% `start`->probe slots followed by every same-module (FromProbe -> ToProbe)
+%% ordered pair. No hash collision: slots are dense and exact.
+edge_capacity(Manifests) ->
+    lists:sum([begin N = length(maps:get(probes, M)), N + N * N end || M <- Manifests]).
+
+prepare(Manifests, Bits) -> prepare(Manifests, Bits, clause_outcome_probe).
+
+prepare(Manifests, Bits, Metric) ->
+    case check_capacity(Manifests, Bits, Metric) of
         ok ->
             {ok, Ids, Builds} = validate_manifests(Manifests),
-            Canonical = [canonical(Id) || Id <- Ids],
-            Fingerprint = crypto:hash(sha256, term_to_binary(
-                {efz_bitmap, 1, clause_outcome_probe, 1, 1, Bits, Canonical},
-                [deterministic])),
-            Table = ets:new(efz_bitmap_slots, [set, protected, {read_concurrency, true}]),
-            true = ets:insert(Table, [{'$efz_bitmap_schema', Fingerprint} |
-                [{Id, Slot} || {Id, Slot} <- lists:zip(Ids, lists:seq(0, length(Ids)-1))]]),
+            {Table, IdsTuple, Fingerprint, Layout} = case Metric of
+                clause_outcome_probe ->
+                    Canonical = [canonical(Id) || Id <- Ids],
+                    F = crypto:hash(sha256, term_to_binary(
+                        {efz_bitmap, 1, clause_outcome_probe, 1, 1, Bits, Canonical},
+                        [deterministic])),
+                    T = ets:new(efz_bitmap_slots, [set, protected, {read_concurrency, true}]),
+                    true = ets:insert(T, [{'$efz_bitmap_schema', F} |
+                        [{Id, Slot} || {Id, Slot} <- lists:zip(Ids, lists:seq(0, length(Ids)-1))]]),
+                    {T, list_to_tuple(Ids), F, ok};
+                edge_transition ->
+                    Sorted = lists:sort(fun(A, B) ->
+                        canonical(maps:get(module, A)) =< canonical(maps:get(module, B)) end,
+                        Manifests),
+                    ELayout = edge_layout(Sorted),
+                    F = crypto:hash(sha256, term_to_binary(
+                        {efz_bitmap, 1, edge_transition, 1, 1, Bits, edge_fingerprint(ELayout)},
+                        [deterministic])),
+                    T = ets:new(efz_bitmap_slots, [set, protected, {read_concurrency, true}]),
+                    true = ets:insert(T, [{'$efz_bitmap_schema', F} |
+                        [{Key, Value} || {Key, Value} <- edge_slot_rows(ELayout)]]),
+                    {T, undefined, F, ELayout}
+            end,
             {ok, #{kind => efz_bitmap_schema, version => 1, table => Table,
-                   owner => self(), ids => list_to_tuple(Ids), fingerprint => Fingerprint,
+                   metric => Metric, owner => self(),
+                   ids => IdsTuple, layout => Layout,
+                   fingerprint => Fingerprint,
                    capacity => Bits, builds => Builds}};
         Error -> Error
     end.
+
+edge_layout(Manifests) ->
+    {Layout, _} = lists:foldl(fun(M, {Acc, Base}) ->
+        Probes = maps:get(probes, M),
+        Ids = lists:sort([maps:get(probe_id, P) || P <- Probes]),
+        N = length(Ids),
+        Index = lists:zip(Ids, lists:seq(0, N - 1)),
+        Entry = #{module => maps:get(module, M), build_id => maps:get(build_id, M),
+                  probe_ids => Ids, index => maps:from_list(Index),
+                  n => N, base => Base},
+        {Acc ++ [Entry], Base + N + N * N}
+    end, {[], 0}, Manifests),
+    Layout.
+
+edge_fingerprint(Layout) ->
+    [{M, B, N, Base, Ids} || #{module := M, build_id := B, n := N, base := Base,
+                               probe_ids := Ids} <- Layout].
+
+edge_slot_rows(Layout) ->
+    lists:append([begin
+        Mod = maps:get(module, E), B = maps:get(build_id, E),
+        Base = maps:get(base, E), N = maps:get(n, E), Ids = maps:get(probe_ids, E),
+        StartRows = [{{Mod, B, {edge, start, P}}, Base + I}
+                     || {P, I} <- lists:zip(Ids, lists:seq(0, N - 1))],
+        PairRows = [{{Mod, B, {edge, {Mod, B, F}, T}}, Base + N + I * N + J}
+                    || {F, I} <- lists:zip(Ids, lists:seq(0, N - 1)),
+                       {T, J} <- lists:zip(Ids, lists:seq(0, N - 1))],
+        StartRows ++ PairRows
+    end || E <- Layout]).
 
 validate_manifests(Manifests) when is_list(Manifests), Manifests =/= [] ->
     case [Error || M <- Manifests, (Error = efz_cov_manifest:validate(M)) =/= ok] of
@@ -57,6 +129,15 @@ validate_manifests(_) -> {error, automatic_coverage_requires_manifests}.
 
 canonical({Module, Build, Probe}) -> {atom_to_binary(Module, utf8), Build, Probe}.
 
+valid_schema(#{kind := efz_bitmap_schema, version := 1, table := T,
+               owner := Owner, fingerprint := F, capacity := Bits,
+               metric := edge_transition, layout := Layout})
+  when is_pid(Owner), is_binary(F), byte_size(F) =:= 32, is_list(Layout),
+       is_integer(Bits), Bits > 0, Bits rem 64 =:= 0 ->
+    Total = lists:sum([N + N * N || #{n := N} <- Layout]),
+    try ets:info(T, owner) =:= Owner andalso Total =< Bits andalso
+        ets:lookup(T, '$efz_bitmap_schema') =:= [{'$efz_bitmap_schema', F}]
+    catch error:badarg -> false end;
 valid_schema(#{kind := efz_bitmap_schema, version := 1, table := T,
                owner := Owner, fingerprint := F, ids := Ids, capacity := Bits})
   when is_pid(Owner), is_binary(F), byte_size(F) =:= 32,
@@ -215,6 +296,43 @@ hit(Id, {efz_context, 1, Ref, {bitmap, #{table := T, capacity := Bits}, Words, A
     end;
 hit(_, _) -> error({efz_infrastructure, invalid_coverage_context}).
 
+%% Edge bitmap: the previous probe is execution-scoped state (like ETS); the
+%% pair ({M,B,{edge, From, To}}) maps to an exact dense slot prepared from the
+%% selected manifests. Only same-module transitions and start->probe are
+%% represented here; cross-module sources are rejected as unexpected.
+edge(Id, {efz_context, 1, Ref, {bitmap, #{table := T, capacity := Bits, metric := edge_transition}, Words, Active}, Owner}) ->
+    try
+        1 = atomics:get(Active, 1),
+        %% Bitmap edge state is per-process: the root observes its transitions;
+        %% an admitted descendant starts a fresh transition stream from `start`.
+        From = case get('$efz_bitmap_prev') of
+            P when P =/= undefined -> P;
+            _ -> start
+        end,
+        {M, B, To} = Id,
+        Key = case From of
+            start -> {M, B, {edge, start, To}};
+            {PM, PB, _} when PM =:= M, PB =:= B ->
+                {M, B, {edge, From, To}};
+            _ -> {M, B, {edge, start, To}}
+        end,
+        put('$efz_bitmap_prev', Id),
+        case ets:lookup(T, Key) of
+            [{Key, Slot}] when is_integer(Slot), Slot >= 0, Slot < Bits ->
+                Word = Slot div 64 + 1,
+                Mask = 1 bsl (Slot rem 64),
+                set_bit(Words, Active, Word, Mask, Ref, Key, Owner);
+            _ -> fail(Ref, Owner, {unexpected_probe_or_build, Key})
+        end
+    catch
+        error:{badmatch, _} -> fail(Ref, Owner, late_coverage_hit);
+        error:badarg -> fail(Ref, Owner, invalid_coverage_table)
+    end;
+edge(Id, {efz_context, 1, Ref, {bitmap, #{metric := M}, _, _}, Owner}) when M =/= edge_transition ->
+    _ = Id,
+    fail(Ref, Owner, unsupported_bitmap_metric);
+edge(_, _) -> error({efz_infrastructure, invalid_coverage_context}).
+
 set_bit(Words, Active, Word, Mask, Ref, Id, Owner) ->
     Old = atomics:get(Words, Word),
     case Old band Mask of
@@ -312,6 +430,14 @@ wordwise(<<L:64/little-unsigned, Ls/binary>>,
     W = case Mode of difference -> L band bnot G; union -> L bor G end,
     wordwise(Ls, Gs, Mode, [<<W:64/little-unsigned>> | Acc]).
 
+decode(#{fingerprint := F, capacity := Bits, metric := edge_transition,
+         layout := Layout} = Schema,
+       {efz_bitmap_snapshot, 1, F, Bytes}) when byte_size(Bytes) =:= Bits div 8 ->
+    case valid_schema(Schema) of
+        true ->
+            {ok, lists:sort(edge_identities(Layout, Bytes, 0, []))};
+        false -> {error, invalid_bitmap_schema}
+    end;
 decode(#{fingerprint := F, capacity := Bits, ids := Ids} = Schema,
        {efz_bitmap_snapshot, 1, F, Bytes}) when byte_size(Bytes) =:= Bits div 8 ->
     case valid_schema(Schema) of
@@ -323,6 +449,31 @@ decode(#{fingerprint := F, capacity := Bits, ids := Ids} = Schema,
         false -> {error, invalid_bitmap_schema}
     end;
 decode(_, _) -> {error, incompatible_coverage_schema}.
+
+edge_identities([], _Bytes, _Slot, Acc) -> Acc;
+edge_identities([#{module := M, build_id := B, probe_ids := Ids, n := N} | Rest],
+                Bytes, Slot0, Acc) ->
+    Slot1 = Slot0,
+    Start = [begin
+        P = lists:nth(I + 1, Ids),
+        case bit_at(Bytes, Slot1 + I) of
+            true -> {M, B, {edge, start, P}};
+            false -> none
+        end
+    end || I <- lists:seq(0, N - 1)],
+    Pairs = [begin
+        F = lists:nth(I + 1, Ids),
+        T = lists:nth(J + 1, Ids),
+        case bit_at(Bytes, Slot1 + N + I * N + J) of
+            true -> {M, B, {edge, {M, B, F}, T}};
+            false -> none
+        end
+    end || I <- lists:seq(0, N - 1), J <- lists:seq(0, N - 1)],
+    Next = lists:flatten([X || X <- Start ++ Pairs, X =/= none]),
+    edge_identities(Rest, Bytes, Slot1 + N + N * N, Acc ++ Next).
+
+bit_at(Bytes, Slot) ->
+    (binary:at(Bytes, Slot div 8) band (1 bsl (Slot rem 8))) =/= 0.
 
 valid_padding(Bytes, Count) ->
     First = Count div 8,

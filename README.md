@@ -170,6 +170,10 @@ metadata. Automatic campaigns require validated artifacts; they do not fall
 back to manual feedback. Do not preload an ordinary target or replace target
 code during a campaign; use a fresh VM when switching builds.
 
+For a step-by-step guide to writing, wiring and checking your own EFZ harnesses
+(including term/API and stateful targets), use the repository skill
+`.dsh/skills/efz-harness-authoring/SKILL.md`.
+
 ```sh
 # Deterministic coverage, semantics, identity and lifecycle checks:
 rebar3 eunit --module=efz_phase2_tests
